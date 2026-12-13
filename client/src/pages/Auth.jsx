@@ -1,5 +1,5 @@
 
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { loginUser, registerUser } from '../services/api';
 
 function Auth({ onLogin }) {
@@ -10,8 +10,13 @@ function Auth({ onLogin }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
+  const submitting = useRef(false);
+
   async function handleSubmit(event) {
     event.preventDefault();
+
+    if (submitting.current) return;
+
     setError('');
 
     if (!email.trim() || !password) {
@@ -29,6 +34,15 @@ function Auth({ onLogin }) {
       return;
     }
 
+    if (
+      isRegister &&
+      new TextEncoder().encode(password).length > 72
+    ) {
+      setError('Password must not exceed 72 bytes.');
+      return;
+    }
+
+    submitting.current = true;
     setLoading(true);
 
     try {
@@ -52,11 +66,14 @@ function Auth({ onLogin }) {
     } catch (error) {
       setError(error.message);
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   }
 
   function switchForm() {
+    if (submitting.current) return;
+
     setIsRegister(!isRegister);
     setError('');
     setPassword('');
@@ -98,6 +115,7 @@ function Auth({ onLogin }) {
                 onChange={event => setName(event.target.value)}
                 autoComplete="name"
                 maxLength={100}
+                disabled={loading}
                 required
               />
             </>
@@ -111,6 +129,7 @@ function Auth({ onLogin }) {
             value={email}
             onChange={event => setEmail(event.target.value)}
             autoComplete="email"
+            disabled={loading}
             required
           />
 
@@ -124,6 +143,7 @@ function Auth({ onLogin }) {
             autoComplete={
               isRegister ? 'new-password' : 'current-password'
             }
+            disabled={loading}
             required
           />
 

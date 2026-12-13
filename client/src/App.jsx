@@ -1,5 +1,4 @@
-
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Auth from './pages/Auth';
 
 import {
@@ -43,6 +42,32 @@ function App() {
   const [activePage, setActivePage] = useState('Dashboard');
   const [loading, setLoading] = useState(Boolean(token));
   const [saving, setSaving] = useState(false);
+  const [tasksLoading, setTasksLoading] = useState(Boolean(token));
+  const [taskLoadError, setTaskLoadError] = useState('');
+  const [pendingIds, setPendingIds] = useState([]);
+  const savingRef = useRef(false);
+  const pendingRef = useRef(new Set());
+  const sessionRef = useRef(0);
+
+  function lockTask(id) {
+    if (pendingRef.current.has(id)) return false;
+    pendingRef.current.add(id);
+    setPendingIds([...pendingRef.current]);
+    return true;
+  }
+
+  function unlockTask(id) {
+    pendingRef.current.delete(id);
+    setPendingIds([...pendingRef.current]);
+  }
+
+  function resetRequests() {
+    sessionRef.current += 1;
+    savingRef.current = false;
+    pendingRef.current.clear();
+    setSaving(false);
+    setPendingIds([]);
+  }
   const [error, setError] = useState('');
   const [formError, setFormError] = useState('');
   const [success, setSuccess] = useState('');
@@ -52,38 +77,55 @@ function App() {
 
     let cancelled = false;
 
-    async function loadData() {
-      try {
-        const [profile, taskList] = await Promise.all([
-          getProfile(token),
-          getTasks(token)
-        ]);
+    const session = sessionRef.current;
+    const isCurrent = () => !cancelled && sessionRef.current === session;
 
-        if (!cancelled) {
-          setUser(profile);
-          setTasks(taskList);
-        }
-
-      } catch (error) {
-        if (cancelled) return;
-
-        if (error.status === 401) {
-          localStorage.removeItem('token');
-          setToken('');
-          setUser(null);
-          setTasks([]);
-        } else {
-          setError(error.message);
-        }
-
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+    function handleLoadError(error, isProfile) {
+      if (!isCurrent()) return;
+      if (error.status === 401) {
+        sessionRef.current += 1;
+        localStorage.removeItem('token');
+        setToken('');
+        setUser(null);
+        setTasks([]);
+        setLoading(false);
+        setTasksLoading(false);
+        savingRef.current = false;
+        pendingRef.current.clear();
+        setSaving(false);
+        setPendingIds([]);
+        setShowForm(false);
+      } else if (isProfile) {
+        setError(error.message || 'Unable to load your account.');
+      } else {
+        setTaskLoadError(error.message || 'Unable to load tasks.');
       }
     }
 
-    loadData();
+    async function loadProfile() {
+      try {
+        const profile = await getProfile(token);
+        if (isCurrent()) setUser(profile);
+      } catch (error) {
+        handleLoadError(error, true);
+      } finally {
+        if (isCurrent()) setLoading(false);
+      }
+    }
+
+    async function loadTasks() {
+      try {
+        const taskList = await getTasks(token);
+        if (isCurrent()) setTasks(taskList);
+      } catch (error) {
+        handleLoadError(error, false);
+      } finally {
+        if (isCurrent()) setTasksLoading(false);
+      }
+    }
+
+    loadProfile();
+    loadTasks();
 
     return () => {
       cancelled = true;
@@ -91,6 +133,9 @@ function App() {
   }, [token]);
 
   function handleLogin(userData, userToken) {
+    resetRequests();
+    setTasksLoading(true);
+    setTaskLoadError('');
     localStorage.setItem('token', userToken);
     setUser(userData);
     setTasks([]);
@@ -101,6 +146,9 @@ function App() {
   }
 
   function handleLogout() {
+    resetRequests();
+    setTasksLoading(false);
+    setTaskLoadError('');
     localStorage.removeItem('token');
     setToken('');
     setUser(null);
@@ -139,6 +187,7 @@ function App() {
   }
 
   function openAddForm() {
+    if (savingRef.current || tasksLoading || taskLoadError) return;
     setTask({ ...emptyTask });
     setEditingId(null);
     setFormError('');
@@ -154,6 +203,7 @@ function App() {
 
   async function handleSubmit(event) {
     event.preventDefault();
+    if (savingRef.current || tasksLoading || taskLoadError) return;
 
     setFormError('');
     setError('');
@@ -173,6 +223,10 @@ function App() {
       description: task.description.trim()
     };
 
+    const session = sessionRef.current;
+    const id = editingId;
+    if (id && !lockTask(id)) return;
+    savingRef.current = true;
     setSaving(true);
 
     try {
@@ -182,6 +236,8 @@ function App() {
           taskData,
           token
         );
+
+        if (sessionRef.current !== session) return;
 
         setTasks(previousTasks =>
           previousTasks.map(item =>
@@ -193,6 +249,7 @@ function App() {
 
       } else {
         const newTask = await createTask(taskData, token);
+        if (sessionRef.current !== session) return;
 
         setTasks(previousTasks => [
           ...previousTasks,
@@ -205,13 +262,18 @@ function App() {
       closeForm();
 
     } catch (error) {
-      handleApiError(error, true);
+      if (sessionRef.current === session) handleApiError(error, true);
     } finally {
-      setSaving(false);
+      if (sessionRef.current === session) {
+        savingRef.current = false;
+        setSaving(false);
+        if (id) unlockTask(id);
+      }
     }
   }
 
   function editTask(selectedTask) {
+    if (savingRef.current || pendingRef.current.has(selectedTask._id)) return;
     setTask({
       title: selectedTask.title,
       description: selectedTask.description || '',
@@ -227,15 +289,19 @@ function App() {
   }
 
   async function removeTask(id) {
+    if (pendingRef.current.has(id)) return;
     if (!window.confirm('Are you sure you want to delete this task?')) {
       return;
     }
 
+    if (!lockTask(id)) return;
+    const session = sessionRef.current;
     setError('');
     setSuccess('');
 
     try {
       await deleteTask(id, token);
+      if (sessionRef.current !== session) return;
 
       setTasks(previousTasks =>
         previousTasks.filter(item => item._id !== id)
@@ -244,11 +310,15 @@ function App() {
       setSuccess('Task deleted successfully.');
 
     } catch (error) {
-      handleApiError(error);
+      if (sessionRef.current === session) handleApiError(error);
+    } finally {
+      if (sessionRef.current === session) unlockTask(id);
     }
   }
 
   async function changeStatus(id, status) {
+    if (!lockTask(id)) return;
+    const session = sessionRef.current;
     setError('');
     setSuccess('');
 
@@ -259,6 +329,8 @@ function App() {
         token
       );
 
+      if (sessionRef.current !== session) return;
+
       setTasks(previousTasks =>
         previousTasks.map(item =>
           item._id === id ? updatedTask : item
@@ -268,7 +340,9 @@ function App() {
       setSuccess('Task status updated.');
 
     } catch (error) {
-      handleApiError(error);
+      if (sessionRef.current === session) handleApiError(error);
+    } finally {
+      if (sessionRef.current === session) unlockTask(id);
     }
   }
 
@@ -430,10 +504,20 @@ function App() {
           <button
             className="add-task-btn"
             onClick={openAddForm}
+            disabled={tasksLoading || Boolean(taskLoadError) || saving}
           >
             + Add Task
           </button>
         </header>
+
+        {tasksLoading && <p role="status">Loading tasks...</p>}
+
+        {taskLoadError && (
+          <div className="error-message" role="alert">
+            Unable to load tasks: {taskLoadError}
+            <button onClick={() => window.location.reload()}>Retry</button>
+          </div>
+        )}
 
         {error && (
           <div className="error-message" role="alert">
@@ -449,7 +533,7 @@ function App() {
           </div>
         )}
 
-        {activePage === 'Dashboard' && (
+        {!tasksLoading && !taskLoadError && activePage === 'Dashboard' && (
           <section className="stats-container">
             <div className="stat-card total">
               <p>Total Tasks</p>
@@ -473,7 +557,7 @@ function App() {
           </section>
         )}
 
-        {activePage === 'Dashboard' && (
+        {!tasksLoading && !taskLoadError && activePage === 'Dashboard' && (
           <section className="upcoming-section">
             <h2>Upcoming Deadlines</h2>
 
@@ -493,7 +577,7 @@ function App() {
           </section>
         )}
 
-        {activePage === 'Dashboard' && overdueTasks.length > 0 && (
+        {!tasksLoading && !taskLoadError && activePage === 'Dashboard' && overdueTasks.length > 0 && (
           <section className="upcoming-section overdue-section">
             <h2>Overdue Tasks ({overdueTasks.length})</h2>
 
@@ -509,6 +593,7 @@ function App() {
           </section>
         )}
 
+        {!tasksLoading && !taskLoadError && (
         <section className="tasks-section">
 
           <div className="section-heading">
@@ -622,6 +707,7 @@ function App() {
                           aria-label={`Status of ${item.title}`}
                           className="status-select"
                           value={item.status}
+                          disabled={pendingIds.includes(item._id)}
                           onChange={event =>
                             changeStatus(item._id, event.target.value)
                           }
@@ -637,6 +723,7 @@ function App() {
                           <button
                             className="edit-btn"
                             onClick={() => editTask(item)}
+                            disabled={pendingIds.includes(item._id) || saving}
                           >
                             Edit
                           </button>
@@ -644,6 +731,7 @@ function App() {
                           <button
                             className="delete-btn"
                             onClick={() => removeTask(item._id)}
+                            disabled={pendingIds.includes(item._id)}
                           >
                             Delete
                           </button>
@@ -657,6 +745,7 @@ function App() {
           )}
 
         </section>
+        )}
       </main>
 
       {showForm && (
